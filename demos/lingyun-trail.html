@@ -1,0 +1,666 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>灵蕴拖尾 · 交互式网页拖尾视效</title>
+<style>
+/* 布局：整屏画布 = 三条测试背景（纯白 / 纯黑 / 图案），拖尾跟着指针走；控制条浮在底部 */
+:root {
+  --ui-bg: rgba(250, 252, 244, .86); --ui-fg: #24300f; --ui-mute: #5f6c49; --ui-line: rgba(60, 80, 20, .18);
+  --ui-on: #4c7d0a; --ui-on-fg: #f7fce8; --stage: #0b0e08;
+  --font: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --ui-bg: rgba(20, 26, 12, .82); --ui-fg: #eef6dc; --ui-mute: #a9b892; --ui-line: rgba(200, 240, 140, .16);
+  --ui-on: #9fd64a; --ui-on-fg: #142006; --stage: #0b0e08; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --ui-bg: rgba(20, 26, 12, .82); --ui-fg: #eef6dc; --ui-mute: #a9b892; --ui-line: rgba(200, 240, 140, .16);
+  --ui-on: #9fd64a; --ui-on-fg: #142006; --stage: #0b0e08; color-scheme: dark }
+html, body { height: 100%; }
+body { background: var(--stage); color: var(--ui-fg); font-family: var(--font); overflow: hidden; }
+#stage { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; display: block; }
+.bar {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 10px;
+  max-width: calc(100% - 2 * max(16px, env(safe-area-inset-left, 0px)));
+  padding: 8px 12px; border-radius: 14px; background: var(--ui-bg); border: 1px solid var(--ui-line);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); font-size: 13px;
+}
+.grp { display: flex; gap: 4px; align-items: center; }
+.grp > span { color: var(--ui-mute); margin-right: 2px; letter-spacing: .04em; }
+.bar button {
+  font: inherit; color: var(--ui-fg); background: transparent; border: 1px solid var(--ui-line);
+  border-radius: 999px; padding: 4px 11px; cursor: pointer; line-height: 1.4;
+}
+.bar button[aria-pressed="true"] { background: var(--ui-on); color: var(--ui-on-fg); border-color: transparent; }
+.bar button:focus-visible { outline: 2px solid var(--ui-on); outline-offset: 2px; }
+.name { position: fixed; top: calc(14px + env(safe-area-inset-top, 0px)); right: max(16px, env(safe-area-inset-right, 0px));
+  padding: 6px 12px; border-radius: 999px; background: var(--ui-bg); border: 1px solid var(--ui-line); font-size: 13px; color: var(--ui-mute); }
+.name b { color: var(--ui-fg); font-weight: 600; margin-right: 6px; }
+</style>
+</head>
+<body>
+<canvas id="stage" aria-label="拖尾预览画布：移动鼠标或手指，点一下会开一朵四叶印"></canvas>
+<div class="name"><b>灵蕴拖尾</b><span id="hint">移动鼠标或手指试试，点一下开一朵四叶印</span></div>
+<div class="bar" role="toolbar" aria-label="预览设置">
+  <div class="grp" id="bgGrp"><span>背景</span>
+    <button id="bgTri" data-bg="tri" aria-pressed="true">三条</button>
+    <button id="bgBlack" data-bg="black" aria-pressed="false">纯黑</button>
+    <button id="bgWhite" data-bg="white" aria-pressed="false">纯白</button>
+    <button id="bgPat" data-bg="pattern" aria-pressed="false">图案</button>
+  </div>
+  <div class="grp" id="spdGrp"><span>速度</span>
+    <button id="spd1" data-spd="1" aria-pressed="true">原速</button>
+    <button id="spd4" data-spd="0.25" aria-pressed="false">¼ 慢放</button>
+  </div>
+  <div class="grp"><button id="demoBtn" aria-pressed="true">自动演示</button></div>
+</div>
+
+<script>
+/* 灵蕴拖尾 · 网页 / 鼠标版
+   设计灵感源自纳西妲冲刺身后的草元素灵光拖尾，从弹幕引擎剥离为可跟随任意指针路径的独立交互视效。
+   物理：
+   - 笔尖用临界阻尼弹簧跟随指针（约 6 Hz），滤掉鼠标采样的抖动，有一点惯性；固定 240 Hz 子步积分。
+   - 按走过的距离每 3 像素留一个点（不按时间）：慢慢移动不会挤成一团，停下就不出新线。点生成后固定在原地，只随年龄淡掉、略往外散、略上浮。
+   双螺旋曲线运动模型：
+   - 是同一根螺旋的两边：同一个相位，相位到 0、π 处交叉 → 一个接一个的「眼睛」；眼睛长度跟速度走，拖尾里约 1.3 个。
+   - 不对称：朝屏幕上方那条拱得高，另一条几乎是平的（只往外 0.3–0.55 倍）；往上下走时没有「上方」，两条对称。
+   - 新的一段是实心亮管 → 变老后在原地断成一节节短段 → 缩短变细 → 淡掉；交叉处一条在前（略亮）一条在后。
+   - 外面是一片比两条线宽的柔光，里面淡网格、交点小四角星，边缘一排小点；两条线之间不另外填色（会像一片叶子）。
+   - 速度自适应强度：随平滑速度（60-650 px/s）动态收敛，低速时自动收细变淡，高速移动时展开完整光带与四叶印。
+   - 四叶印采用标准矢量双轮廓路径，支持霓虹描边向半调/LED 点阵渐变，粒子具备初速度、阻尼与微弱上浮。 */
+(() => {
+const cv = document.getElementById('stage'), mctx = cv.getContext('2d');
+// 双通道物理合光模型（解决亮底绿光发灰或消失问题）：
+//   拖尾整个先画在一张透明的「光」图 LB 上（只用暗底的颜色），再按光的规矩合到底上：
+//   ① 相加（lighter）：底 + 光，到白为止，纯白上完全看不出（黑底上和直接画一样）；中间亮度的底上芯会冲成白、光晕往亮绿提——过曝感。
+//      （pure additive 在亮灰纹理上过曝较强，因此按比例混入 screen 进行柔顺压缩）
+//   ② 很淡的一层正片叠底：只在亮底上留下一点影子。用缩小再放大的（糊的）光图来叠——亮底上看到的是一团柔和的泛光，
+//      不是一颗颗带色边的点（清楚的叠，小点会成「白芯 + 色圈」，像气泡）；再叠一点点清楚的，留个轮廓
+const LB = document.createElement('canvas'), ctx = LB.getContext('2d'), _q = (ctx.imageSmoothingQuality = 'high'), TB = document.createElement('canvas'), tbx = TB.getContext('2d'), TS = 6;
+// 合光参数：soft=柔影正片叠底，sharp=锐边正片叠底，add=相加高光占比（其余为滤色）
+const LP = {soft: .75, sharp: .16, add: .55};
+const T1 = document.createElement('canvas'), t1x = T1.getContext('2d');   // 白底影子：先缩 3 倍、再缩 2 倍，再一级级放大回来（一次放大 6 倍会出块状台阶）
+// 光面单独一张（SB），网格一张（LT）：好做真正模糊的边和尾部淡出（见 draw 里光面那段）
+const SB = document.createElement('canvas'), sbx = SB.getContext('2d'), LT = document.createElement('canvas'), ltx = LT.getContext('2d');
+const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let W = 0, H = 0, DPR = 1;
+const NC = {glow: 'rgba(110,220,30,', core: 'rgba(222,255,160,', band: 'rgba(120,205,40,', dark: 'rgba(16,30,4,'};
+const LC = {halo: '110,220,30', core: '230,255,175', band: '60,195,45', dot: '190,255,120'};
+const smooth = (a, b, v) => { const p = Math.min(1, Math.max(0, (v - a) / (b - a))); return p * p * (3 - 2 * p); };
+const c01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
+const eOut3 = p => 1 - (1 - p) ** 3;
+const easeBack = (p, k = 2.2) => 1 + (k + 1) * (p - 1) ** 3 + k * (p - 1) ** 2;
+const rnd = (a, b) => a + Math.random() * (b - a);
+// 平滑噪声：值噪声 + 五次插值，两层
+const NT = Array.from({length: 512}, () => Math.random());
+const n1 = x => { const i = Math.floor(x), f = x - i, u = f * f * f * (f * (f * 6 - 15) + 10), a = NT[i & 511], b = NT[(i + 1) & 511]; return (a + (b - a) * u) * 2 - 1; };
+const noise = (x, sd) => n1(x + sd * 37.1) * .7 + n1(x * 2.3 + sd * 91.7 + 17) * .3;
+
+/* ---- 背景：三条 / 纯黑 / 纯白 / 图案 ---- */
+const BG = document.createElement('canvas'), bgx = BG.getContext('2d');
+let bgMode = 'tri';
+function paintPattern(g, x, y, w, h) {
+  const gr = g.createLinearGradient(x, y, x + w, y + h);
+  gr.addColorStop(0, '#2f6b63'); gr.addColorStop(.45, '#8fc4a4'); gr.addColorStop(1, '#efe4c2');
+  g.fillStyle = gr; g.fillRect(x, y, w, h);
+  g.save(); g.beginPath(); g.rect(x, y, w, h); g.clip();
+  const blobs = [[.12, .3, .32, '#f6efd6'], [.55, .75, .4, '#3f8a72'], [.82, .2, .28, '#fff7dd'], [.35, .9, .22, '#c9e6a6'], [.7, .55, .18, '#1f4f4a']];
+  for (const [bx, by, br, col] of blobs) { const r = br * Math.max(w, h * 2); const g2 = g.createRadialGradient(x + bx * w, y + by * h, 0, x + bx * w, y + by * h, r); g2.addColorStop(0, col + 'aa'); g2.addColorStop(1, col + '00'); g.fillStyle = g2; g.fillRect(x, y, w, h); }
+  g.fillStyle = 'rgba(255,255,255,.16)';                     // 淡网点
+  for (let yy = y + 6; yy < y + h; yy += 14) for (let xx = x + ((yy / 14) % 2) * 7; xx < x + w; xx += 14) { g.beginPath(); g.arc(xx, yy, 1.6 + 1.2 * Math.sin(xx * .01 + yy * .013), 0, 7); g.fill(); }
+  g.restore();
+}
+function paintBg() {
+  BG.width = Math.round(W * DPR); BG.height = Math.round(H * DPR); bgx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const h3 = H / 3;
+  if (bgMode === 'tri') { bgx.fillStyle = '#fff'; bgx.fillRect(0, 0, W, h3); bgx.fillStyle = '#000'; bgx.fillRect(0, h3, W, h3); paintPattern(bgx, 0, h3 * 2, W, H - h3 * 2); }
+  else if (bgMode === 'black') { bgx.fillStyle = '#000'; bgx.fillRect(0, 0, W, H); }
+  else if (bgMode === 'white') { bgx.fillStyle = '#fff'; bgx.fillRect(0, 0, W, H); }
+  else paintPattern(bgx, 0, 0, W, H);
+  if (bgMode === 'tri') {                                   // 每条左上角标底色
+    bgx.font = '600 13px ' + getComputedStyle(document.body).fontFamily;
+    ['纯白', '纯黑', '图案'].forEach((t, i) => { const y = h3 * i + 18 + (i === 0 ? 40 : 0); bgx.fillStyle = i === 0 ? 'rgba(0,0,0,.07)' : 'rgba(0,0,0,.35)'; const tw = bgx.measureText(t).width; bgx.beginPath(); bgx.roundRect(16, y, tw + 20, 24, 12); bgx.fill(); bgx.fillStyle = i === 0 ? '#3c4a22' : '#eef6dc'; bgx.fillText(t, 26, y + 17); });
+  }
+}
+
+/* ---- 四叶印：标准双轮廓矢量路径（viewBox 139.657，中心 69.83） ---- */
+const SY_OUTER = 'M69.826,0C84.348,14.612 97.131,32.319 94.801,44.869C107.351,42.538 125.045,55.309 139.657,69.831C125.045,84.354 107.338,97.136 94.788,94.805C97.119,107.355 84.348,125.049 69.826,139.661C55.303,125.049 42.525,107.342 44.856,94.792C32.306,97.123 14.612,84.352 0,69.83C14.612,55.307 32.319,42.525 44.869,44.856C42.538,32.306 55.301,14.612 69.826,0Z';
+const SY_INNER = 'M79.154,80.205C78.617,78.978 78.95,78.61 80.141,79.132C84.327,80.968 94.606,84.891 102.101,82.913C115.01,79.507 122.181,69.825 122.181,69.825C122.181,69.825 115.01,60.144 102.101,56.738C94.512,54.735 84.071,58.789 79.99,60.596C78.894,61.081 78.574,60.779 79.051,59.702C80.849,55.644 84.926,45.169 82.918,37.56C79.512,24.651 69.831,17.48 69.831,17.48C69.831,17.48 60.149,24.651 56.743,37.56C54.766,45.053 58.686,55.324 60.522,59.512C61.045,60.705 60.707,61.054 59.524,60.535C55.348,58.702 45.058,54.768 37.555,56.748C24.646,60.154 17.475,69.836 17.475,69.836C17.475,69.836 24.646,79.517 37.555,82.923C44.953,84.875 55.059,81.073 59.344,79.206C60.636,78.644 61.001,79.043 60.425,80.371C58.551,84.689 54.795,94.737 56.738,102.101C60.144,115.01 69.826,122.181 69.826,122.181C69.826,122.181 79.507,115.01 82.913,102.101C84.882,94.641 81.001,84.427 79.154,80.205Z';
+const SY_C = 69.83;
+const SY = (() => {
+  const solid = new Path2D(SY_OUTER), ring = new Path2D(SY_OUTER + SY_INNER), DOTC = new Map();
+  // 空心半调：点的大小按离外轮廓的距离定，轮廓上最大、往里变小、中间空；轮廓外一圈小点把边柔化
+  const dots = G => {
+    let o = DOTC.get(G); if (o) return o;
+    const N = G * 8, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d');
+    g.scale(N / (SY_C * 2), N / (SY_C * 2)); g.fill(solid);
+    const d = g.getImageData(0, 0, N, N).data, ins = (x, y) => x >= 0 && y >= 0 && x < N && y < N && d[(y * N + x) * 4 + 3] > 127, edge = [];
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (ins(x, y) && (!ins(x - 1, y) || !ins(x + 1, y) || !ins(x, y - 1) || !ins(x, y + 1))) edge.push(x, y);
+    const out = [];
+    for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
+      const px = (i + .5) * 8, py = (j + .5) * 8; let m = 1e9;
+      for (let e = 0; e < edge.length; e += 2) { const dx = edge[e] - px, dy = edge[e + 1] - py, q = dx * dx + dy * dy; if (q < m) m = q; }
+      const dist = Math.sqrt(m) / (N / 2), sd = ins(Math.floor(px), Math.floor(py)) ? dist : -dist;
+      if (sd > .27 || sd < -.07) continue;
+      const w = sd >= 0 ? (1 - sd / .27) ** .9 : .45 * (1 + sd / .07); if (w < .12) continue;
+      const u = ((i + .5) / G) * 2 - 1, v = ((j + .5) / G) * 2 - 1, hh = Math.sin(i * 127.1 + j * 311.7) * 43758.5453;
+      out.push({u, v, w, ang: (Math.atan2(v, u) / (2 * Math.PI) + 1.25) % 1, h: hh - Math.floor(hh)});
+    }
+    o = {cell: 2 / G, list: out}; DOTC.set(G, o); return o;
+  };
+  const spr = (path, rule, mode, dark) => {
+    const N = 160, pad = 18, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d');
+    g.translate(pad, pad); g.scale((N - pad * 2) / (SY_C * 2), (N - pad * 2) / (SY_C * 2)); g.lineJoin = 'round';
+    g.shadowColor = dark ? 'rgba(60,130,0,.6)' : NC.glow + '.9)'; g.shadowBlur = 14;
+    const col = dark ? 'rgba(96,178,14,1)' : NC.core + '1)';
+    if (mode === 'line') { g.strokeStyle = col; g.lineWidth = 9; g.stroke(path); g.shadowBlur = 0; g.stroke(path); }
+    else { g.fillStyle = col; g.fill(path, rule); g.shadowBlur = 0; g.fill(path, rule); }
+    return {c, k: (N / 2) / ((N - pad * 2) / 2)};
+  };
+  // 霓虹描边 + 极淡内填：保持空心高光层次
+  const fillS = (() => {
+    const N = 160, pad = 18, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d');
+    g.translate(pad, pad); g.scale((N - pad * 2) / (SY_C * 2), (N - pad * 2) / (SY_C * 2)); g.lineJoin = 'round';
+    g.fillStyle = 'rgba(90,200,40,.26)'; g.fill(solid);
+    g.shadowColor = NC.glow + '.9)'; g.shadowBlur = 12; g.strokeStyle = NC.core + '1)'; g.lineWidth = 7; g.stroke(solid); g.shadowBlur = 0; g.stroke(solid);
+    return {c, k: (N / 2) / ((N - pad * 2) / 2)};
+  })();
+  // 轮廓点线采样点集：沿外轮廓等弧长排布亮点
+  let PTS = null;
+  const pts = () => {
+    if (PTS) return PTS;
+    const el = document.createElementNS('http://www.w3.org/2000/svg', 'path'); el.setAttribute('d', SY_OUTER);
+    const L = el.getTotalLength(), N = 360, list = [];
+    for (let i = 0; i < N; i++) { const q = el.getPointAtLength(L * i / N); list.push([(q.x - SY_C) / SY_C, (q.y - SY_C) / SY_C]); }
+    return (PTS = {list, L: L / SY_C});
+  };
+  // LED 点阵描边：将轮廓粒子落在离散网格上形成方正带间隙的点阵高光，
+  //   每颗点自己不带光晕，整个形状底下垫一团共同的柔和绿光）。取法：格子边长 2/G（单位：尖角半径），离外轮廓不到 0.38 格的格子中心放一颗点
+  //   （所以斜边是阶梯、尖角处偶尔并两颗，和原版一样）；之前是沿轮廓等距排圆点、点几乎挨着、每颗各带光晕 → 珠子串
+  const LEDC = new Map();
+  const led = G => {
+    let o = LEDC.get(G); if (o) return o;
+    const P = pts().list, gp = 2 / G, cand = new Map(), out = [];
+    for (const [x, y] of P) { const i = Math.round(x / gp), j = Math.round(y / gp); for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) cand.set((i + di) + ',' + (j + dj), [i + di, j + dj]); }
+    for (const [i, j] of cand.values()) {
+      const u = i * gp, v = j * gp; let m = 1e9; for (const [x, y] of P) { const d = (x - u) ** 2 + (y - v) ** 2; if (d < m) m = d; }
+      if (Math.sqrt(m) > .38 * gp) continue;
+      const hh = Math.sin(i * 127.1 + j * 311.7) * 43758.5453;
+      out.push({u, v, ang: (Math.atan2(v, u) / (2 * Math.PI) + 1.25) % 1, h: hh - Math.floor(hh)});
+    }
+    o = {cell: gp, list: out}; LEDC.set(G, o); return o;
+  };
+  // 点阵底下共同的柔光：沿外轮廓描粗线再模糊（点线描边用）；整块实心形状模糊（半调点阵用）
+  const soft = mode => { const N = 160, pad = 18, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d');
+    g.translate(pad, pad); g.scale((N - pad * 2) / (SY_C * 2), (N - pad * 2) / (SY_C * 2)); g.lineJoin = 'round'; g.shadowColor = NC.glow + '1)'; g.shadowBlur = 24;
+    if (mode === 'line') { g.strokeStyle = NC.glow + '.26)'; g.lineWidth = 12; g.stroke(solid); } else { g.fillStyle = NC.glow + '.13)'; g.fill(solid); }   // 要散、要淡：只是一团光，不能看成一根绿绳或一块实心
+    return {c, k: (N / 2) / ((N - pad * 2) / 2)}; };
+  return {dots, pts, led, ring: spr(ring, 'evenodd', 'fill'), line: spr(solid, 'nonzero', 'line'), fill: fillS, softLine: soft('line'), softFill: soft('fill')};
+})();
+// 柔光小图（径向渐变，边缘渐隐到 0）：粒子、点线描边的每颗点都用它画光晕。之前用实心圆当光晕，放大看是一圈深绿硬边，像气泡
+const GLOW = (() => { const N = 64, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d'), r = g.createRadialGradient(N / 2, N / 2, 0, N / 2, N / 2, N / 2);
+  r.addColorStop(0, `rgba(${LC.halo},1)`); r.addColorStop(.25, `rgba(${LC.halo},.55)`); r.addColorStop(.6, `rgba(${LC.halo},.14)`); r.addColorStop(1, `rgba(${LC.halo},0)`); g.fillStyle = r; g.fillRect(0, 0, N, N); return c; })();
+// 高斯光斑预渲染纹理：中心近白、向外按高斯函数平滑衰减，避免硬边圆点感；
+//   四种：针尖亮点（约一半）｜柔光点（约三成）｜带四道细光芒的亮点（约一成）｜很淡的大光斑（像离得近、没对上焦，约一成）；光点之间相加，叠在一起更亮
+const PTS = (() => {
+  const hal = ['205,255,100', '110,220,30', '125,240,175'];             // 光晕颜色：黄绿（多）｜草绿｜薄荷绿
+  const mk = (h, prof) => { const N = 96, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d'), r = g.createRadialGradient(N / 2, N / 2, 0, N / 2, N / 2, N / 2); prof(r, h); g.fillStyle = r; g.fillRect(0, 0, N, N); return c; };
+  const pt = hal.map(h => mk(h, (r, h) => { r.addColorStop(0, 'rgba(255,255,240,1)'); r.addColorStop(.06, 'rgba(250,255,220,.95)'); r.addColorStop(.15, `rgba(${h},.6)`); r.addColorStop(.3, `rgba(${h},.22)`); r.addColorStop(.55, `rgba(${h},.07)`); r.addColorStop(1, `rgba(${h},0)`); }));
+  const bokeh = hal.map(h => mk(h, (r, h) => { r.addColorStop(0, `rgba(${h},.5)`); r.addColorStop(.6, `rgba(${h},.42)`); r.addColorStop(.85, `rgba(${h},.16)`); r.addColorStop(1, `rgba(${h},0)`); }));
+  const flare = (() => { const N = 128, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d'); g.translate(N / 2, N / 2);
+    for (const q of [0, Math.PI / 2]) { g.save(); g.rotate(q); const lg = g.createLinearGradient(-N / 2, 0, N / 2, 0); lg.addColorStop(0, 'rgba(225,255,180,0)'); lg.addColorStop(.5, 'rgba(250,255,228,1)'); lg.addColorStop(1, 'rgba(225,255,180,0)');
+      g.fillStyle = lg; g.beginPath(); g.moveTo(-N / 2, 0); g.quadraticCurveTo(0, -1.7, N / 2, 0); g.quadraticCurveTo(0, 1.7, -N / 2, 0); g.fill(); g.restore(); }
+    return c; })();
+  return {pt, bokeh, flare};
+})();
+const glow = (x, y, R, a) => { if (a <= .005) return; ctx.globalAlpha = a; ctx.drawImage(GLOW, x - R, y - R, R * 2, R * 2); };
+// 笔尖光核：保持柔和发散光晕
+function nDot(X, Y, r, a) {
+  if (a <= .01 || r <= .2) return;
+  const R = r * 3, g = ctx.createRadialGradient(X, Y, 0, X, Y, R);
+  g.addColorStop(0, 'rgba(250,255,228,1)'); g.addColorStop(.3, `rgba(${LC.halo},.6)`); g.addColorStop(1, `rgba(${LC.halo},0)`);
+  ctx.globalAlpha = a; ctx.fillStyle = g; ctx.beginPath(); ctx.arc(X, Y, R, 0, 7); ctx.fill();
+}
+// 画一个四叶印（都是空心的）：kind 'dot' 空心半调｜'ring' 素材原样宽边｜'line' 只描外轮廓；p 生命进度；tw 闪烁
+function mark(kind, X, Y, R, rot, a, p, tw) {
+  if (a <= .01 || R <= .5) return;
+  const c = Math.cos(rot), s = Math.sin(rot);
+  const under = (sp, al) => { if (al <= .01) return; const hw = R * sp.k; ctx.save(); ctx.translate(X, Y); ctx.rotate(rot); ctx.globalAlpha = al; ctx.drawImage(sp.c, -hw, -hw, hw * 2, hw * 2); ctx.restore(); };
+  const onA = smooth(0, .3, p) * (1 - smooth(.6, .95, p));             // 共同柔光跟着点阵整体亮起、退掉
+  if (kind === 'dot') {
+    const G = Math.max(11, Math.min(23, Math.round(2 * R / 4.2))), D = SY.dots(G);
+    const cC = NC.core + '1)';
+    under(SY.softFill, a * .45 * onA);
+    for (const d of D.list) {
+      const tin = c01((p * 3.6 - d.ang * .7) / .3), tout = 1 - c01((p - .6 - .3 * d.h) / .12);
+      const k = eOut3(tin) * tout; if (k <= .02) continue;
+      const rr = R * D.cell * .5 * d.w * k * (1 + tw * .45 * Math.sin(p * 40 + d.h * 30)), x = X + R * (d.u * c - d.v * s), y = Y + R * (d.u * s + d.v * c);
+      ctx.globalAlpha = a * Math.min(1, k * 1.2); ctx.fillStyle = cC; ctx.beginPath(); ctx.arc(x, y, Math.max(.35, rr), 0, 7); ctx.fill();
+    }
+  } else if (kind === 'dotline') {
+    const G = Math.max(9, Math.round(2 * R / Math.max(3.4, R * .17))), D = SY.led(G), dr = Math.max(.55, R * D.cell * .25), cC = `rgba(${LC.core},1)`;
+    under(SY.softLine, a * .5 * onA);
+    ctx.fillStyle = cC;
+    for (const d of D.list) {
+      const tin = c01((p * 3.6 - d.ang * .7) / .3), tout = 1 - c01((p - .6 - .3 * d.h) / .12), k = eOut3(tin) * tout; if (k <= .02) continue;   // 沿轮廓依次亮起，各自挑时候没
+      const fl = 1 + tw * .4 * Math.sin(p * 40 + d.h * 30), x = X + R * (d.u * c - d.v * s), y = Y + R * (d.u * s + d.v * c);
+      ctx.globalAlpha = a * k * (.72 + .28 * d.h); ctx.beginPath(); ctx.arc(x, y, dr * (.65 + .35 * k) * fl, 0, 7); ctx.fill();
+    }
+  } else {
+    const sp = kind === 'ring' ? SY.ring : kind === 'fill' ? SY.fill : SY.line;
+    const sc = p < .18 ? easeBack(p / .18) : 1 - .25 * smooth(.6, 1, p), hw = R * sp.k * sc;
+    ctx.save(); ctx.translate(X, Y); ctx.rotate(rot); ctx.globalAlpha = a * (.7 + .3 * tw); ctx.drawImage(sp.c, -hw, -hw, hw * 2, hw * 2); ctx.restore();
+  }
+}
+
+/* ---- 心形叶印记 ----
+   结构：闭合心形叶廓 + 叶柄 + 末端圆点。
+   节奏：瞬时弹出 -> 光晕微胀 -> 内填退去仅留霓虹描边 -> 点阵化 -> 淡出，全程约 0.3 秒。 */
+const LEAF_D = 'M0,12.5C14,23.5 38.5,44 38.5,70C38.5,83 32,90 23,90C14,90 6,85.7 0,82.5C-6,85.7 -14,90 -23,90C-32,90 -38.5,83 -38.5,70C-38.5,44 -14,23.5 0,12.5Z';
+const LEAF = (() => {
+  const body = new Path2D(LEAF_D), stem = new Path2D('M0,84L0,111'), CY = 72, BOX = 230;   // CY：旋转中心（叶身中部）；BOX：小图边长对应的单位数（含光晕余量）
+  const line = (g, col) => { g.lineJoin = 'miter'; g.miterLimit = 1.6; g.strokeStyle = col; g.lineWidth = 13; g.stroke(body); g.lineCap = 'round'; g.lineWidth = 10; g.stroke(stem); g.fillStyle = col; g.beginPath(); g.arc(0, 127, 6.5, 0, 7); g.fill(); };   // 空心细描边（13px）与紧凑叶柄
+  const mk = (draw) => { const N = 220, c = document.createElement('canvas'); c.width = c.height = N; const g = c.getContext('2d'); g.translate(N / 2, N / 2); g.scale(N / BOX, N / BOX); g.translate(0, -CY); draw(g); return c; };
+  // 霓虹：浅黄绿描边（带绿光）；填色单独一张，好让它先退掉
+  const neon = mk(g => { g.shadowColor = 'rgba(110,220,30,.95)'; g.shadowBlur = 14; line(g, 'rgba(222,255,165,1)'); g.shadowBlur = 0; line(g, 'rgba(228,255,175,1)'); });
+  const fill = mk(g => { g.fillStyle = 'rgba(70,190,30,.16)'; g.fill(body); });   // 很淡，保持空心感
+  const neonD = mk(g => { g.shadowColor = 'rgba(60,130,0,.6)'; g.shadowBlur = 12; line(g, 'rgba(96,178,14,1)'); g.shadowBlur = 0; line(g, 'rgba(110,190,20,1)'); });   // 亮底备用
+  // 点阵：描边区域在格子上的覆盖率 → 点的大小（描边上的点大、填色里的点小）
+  const DOTC = new Map();
+  const dots = G => {
+    let o = DOTC.get(G); if (o) return o;
+    const cell = 110 / G, W = Math.ceil(110 / cell) + 2, Hh = Math.ceil(165 / cell) + 2, S = 6, c = document.createElement('canvas'); c.width = W * S; c.height = Hh * S;
+    const g = c.getContext('2d'); g.scale(S / cell, S / cell); g.translate(55 + cell, 5 + cell); line(g, '#fff');
+    const d = g.getImageData(0, 0, c.width, c.height).data, out = [];
+    for (let j = 0; j < Hh; j++) for (let i = 0; i < W; i++) {
+      let s = 0; for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) s += d[((j * S + y) * c.width + i * S + x) * 4 + 3];
+      const cov = s / (S * S * 255); if (cov < .15) continue;
+      const u = (i + .5) * cell - 55 - cell, v = (j + .5) * cell - 5 - cell - CY, hh = Math.sin(i * 127.1 + j * 311.7) * 43758.5453;
+      out.push({u, v, w: Math.sqrt(cov), h: hh - Math.floor(hh), ord: (v + 80) / 160});
+    }
+    o = {cell, list: out}; DOTC.set(G, o); return o;
+  };
+  const soft = mk(g => { g.shadowColor = 'rgba(110,220,30,1)'; g.shadowBlur = 16; g.fillStyle = 'rgba(110,220,30,.18)'; g.fill(body); line(g, 'rgba(110,220,30,.4)'); });   // 点阵底下共同的柔光（每颗点不再各带光晕）
+  return {neon, fill, neonD, dots, soft, BOX};
+})();
+// 画一个心形叶：R ≈ 叶身半高（和四叶印的 R 同一量级）；p 生命进度 0–1；tw 闪烁
+function leafMark(ctx, X, Y, R, rot, a, p, tw) {
+  if (a <= .01 || R <= .5) return;
+  const s = R / 40, toDot = smooth(.32, .55, p);                                 // 单位 → 像素
+  ctx.save(); ctx.translate(X, Y); ctx.rotate(rot);
+  if (toDot < .99) {
+    const pop = p < .1 ? .82 + .18 * easeBack(p / .1) : 1, hw = LEAF.BOX / 2 * s * pop;   // 弹出：一下子到全大小，略冲过一点
+    const flash = Math.exp(-(((p - .14) / .07) ** 2));                               // 光晕一胀
+    if (flash > .02) { ctx.globalAlpha = a * .55 * flash * (1 - toDot); ctx.drawImage(LEAF.neon, -hw * 1.25, -hw * 1.25, hw * 2.5, hw * 2.5); }
+    ctx.globalAlpha = a * (1 - smooth(.18, .34, p)) * (1 - toDot); ctx.drawImage(LEAF.fill, -hw, -hw, hw * 2, hw * 2);   // 填色先退
+    ctx.globalAlpha = a * (.75 + .25 * tw) * (1 - toDot); ctx.drawImage(LEAF.neon, -hw, -hw, hw * 2, hw * 2);
+  }
+  if (toDot > .01) {
+    const hw = LEAF.BOX / 2 * s; ctx.globalAlpha = a * .45 * toDot * (1 - smooth(.75, .95, p)); ctx.drawImage(LEAF.soft, -hw, -hw, hw * 2, hw * 2);
+    const G = Math.max(9, Math.min(20, Math.round(2 * R / 4.2))), D = LEAF.dots(G);
+    for (const d of D.list) {
+      const tin = c01((toDot * 1.4 - d.ord * .4) / .6), tout = 1 - c01((p - .72 - .2 * d.h) / .1), k = tin * tout; if (k <= .02) continue;
+      const rr = D.cell * s * .5 * d.w * k, x = d.u * s, y = d.v * s;
+      ctx.globalAlpha = a * k; ctx.fillStyle = 'rgba(222,255,160,1)'; ctx.beginPath(); ctx.arc(x, y, Math.max(.35, rr), 0, 7); ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+/* ---- 模拟 ---- */
+const LIFE = .5, DS = 3;                  // 节点最大寿命上限（秒）与等弧长采样步距（像素）
+// 按瞬时速度动态压缩可见长度与时间衰减，避免高速甩动时拖尾过长：
+//   拖尾可见长度 ≈ 230 ×（速度 / 800）^0.45 像素（随速度增长放缓），寿命 = 长度 / 速度，限在 0.12–0.5 秒。急停时快的那段很快退掉。
+const lifeAt = v => Math.min(LIFE, Math.max(.12, 230 * (Math.max(v, 1) / 800) ** .45 / Math.max(v, 1)));
+const visLen = v => Math.max(80, 230 * (Math.max(v, 1) / 800) ** .45);   // 拖尾可见长度（像素）
+let simT = 0, scale = 1;
+const head = {x: 0, y: 0, vx: 0, vy: 0, tx: 1, ty: 0, init: false};
+const target = {x: 0, y: 0};
+let lastEmit = null, sAcc = 0, nodes = [], parts = [], marks = [], nextMarkS = 120, partAcc = 0;
+let ph = Math.random() * 6.28;
+let vS = 0;                                   // 平滑后的速度（0.15 秒低通）：眼睛长度、宽度都看它，免得跟着弹簧的速度波动起毛
+let vL = 0;                                   // 更慢的平滑速度（0.35 秒）：拖尾可见长度看它，急转、短暂减速时长度不跟着塌
+// 为每段螺旋波节独立随机抽样波长倍率、拱高倍率与不对称比例，并在节点间平滑插值
+let eye = {n: -1, kL: 1, kA: 1, kd: .41}, eyeA = 1, eyeKd = .41;
+const EPS = .22, SN = Math.sqrt(1 + EPS * EPS) - EPS, sabs = v => (Math.sqrt(v * v + EPS * EPS) - EPS) / SN;   // 平滑的 |v|：交叉处不出折角
+function emitNode(x, y, tx, ty, speed, tn) {                // tn：这个点准确的出生时刻（一步里出好几个点时按距离插值，不然年龄成台阶、开头张开时边缘出锯齿）
+  sAcc += DS;
+  const s = sAcc;
+  // 一个眼睛（两次交叉之间）的长度：拖尾里约 1.3 个眼睛，限在 110–320 像素；相位速度用平滑噪声变 ±30%，眼睛有长有短
+  const life = lifeAt(vS), lk = Math.max(.55, life / LIFE), Lp = Math.min(300, Math.max(90, vS * life / 1.3));
+  const ei = Math.floor(ph / Math.PI);
+  if (ei !== eye.n) eye = {n: ei, kL: rnd(.75, 1.35), kA: rnd(.85, 1.2), kd: rnd(.28, .56)};
+  eyeA += (eye.kA - eyeA) * .05; eyeKd += (eye.kd - eyeKd) * .05;
+  ph += Math.PI * DS / (Lp * eye.kL) * (1 + .2 * noise(s / 260, 2));
+  // 低速收敛规则：平滑速度越低，两线间距与能量强度同步衰减，防止低速堆积
+  const I = smooth(60, 650, vS);
+  const Aup = Math.min(40, Math.max(10, .15 * Lp)) * (.15 + .85 * I) * eyeA * (1 + .12 * noise(s / 300, 1)), kd = eyeKd + .08 * noise(s / 340, 3);   // 上拱高度；下沉 / 上拱
+  const v = Math.sin(ph), dif = Aup * (1 + kd) / 2 * v, lift = Aup * (1 - kd) / 2 * sabs(v);
+  const nx = -ty, ny = tx, ux = nx * -ny, uy = ny * -ny;        // U：法向里朝屏幕上方的那部分（横着走时 = 正上方，竖着走时 = 0）
+  nodes.push({x, y, nx, ny, s, t: tn, life, z: Math.cos(ph), W: Aup, I, L: visLen(vL), h: Math.random(),   // L：出生时的可见长度（形状按它定，停下后不再变）；h：这个点自己的随机数
+    d: [[nx * dif + ux * lift, ny * dif + uy * lift], [-nx * dif + ux * lift, -ny * dif + uy * lift]]});
+  // 四叶印：按距离随机（多数短、偶尔长）
+  if (s >= nextMarkS && Math.random() < 1.3 * I) {                       // 慢时很少出
+    // 四叶印与心形叶分级抽样：小尺寸(4-7.5)占比约 55%，中尺寸(8-15)约 32%，大尺寸(17-27)约 13%
+    //   小的之后隔得短（40–150 像素），所以小的出得勤；小的只用清楚的描边（太小做点阵会糊成一团）
+    const sz = Math.random(), small = sz < .55, Rk = small ? rnd(4, 7.5) : sz < .88 ? rnd(8, 15) : rnd(17, 27);
+    nextMarkS = s + (small ? Math.max(40 + 110 * Math.random() ** 1.5, vS * rnd(.08, .2)) : Math.max(110 + 230 * Math.random() ** 1.5, vS * rnd(.2, .45)));   // 快的时候也有最小间隔
+    if (!small && Math.random() < .16) {                                            // 约 16% 概率伴生心形叶，沿上侧曲线外沿生长
+      const nd = nodes[nodes.length - 1], d = nd.d[0][1] < nd.d[1][1] ? nd.d[0] : nd.d[1], R = rnd(9, 13) * (.7 + .3 * I);
+      marks.push({x: x + d[0] * .9, y: y + d[1] * .9 - R * 1.2, vx: head.vx * .05, vy: head.vy * .05 - 12, t: simT, life: rnd(.45, .65) * lk, kind: 'leaf', R, rot: (tx >= 0 ? .49 : -.49) + rnd(-.2, .2), vr: rnd(-.3, .3), twN: rnd(2, 4), twP: Math.random() * 2});
+      return;
+    }
+    const off = rnd(-1.25, 1.25) * Aup * (small ? 1.2 : 1), back = rnd(0, 24), R = Rk * (.7 + .3 * I);
+    const st = small ? {kind: Math.random() < .6 ? 'line' : Math.random() < .5 ? 'fill' : 'ring'} : {kind: 'morph', ...markStyle()};
+    marks.push({x: x - ty * off - tx * back, y: y + tx * off - ty * back, vx: head.vx * .08 + rnd(-25, 25), vy: head.vy * .08 + rnd(-25, 15), t: simT, life: (small ? rnd(.35, .65) : rnd(.5, 1) * (R > 16 ? 1.15 : 1)) * lk, ...st,
+      R, rot: rnd(-Math.PI / 4, Math.PI / 4), vr: rnd(-.7, .7) * (small ? 1.6 : 1), twN: rnd(2, 5), twP: Math.random() * 2});
+  }
+}
+// 粒子生成率（融合时间与路径距离积分）：
+//   冲刺（约 2050 像素/秒、人物约 470 像素高）每秒约 16 颗；停下转身时也还在冒 → 时间、距离两项都有；常两三颗扎堆；
+//   生在笔尖后面一小段的光面里、偏下半和下沿；生出来基本留在原地（漂移每秒几十像素）；一下亮起、亮着、最后很快没；寿命和拖尾差不多。
+//   这里：每秒 7 颗 × 强度 + 每走 150 像素一颗，每次 1–3 颗（平均 1.6）；寿命是拖尾的 1–1.6 倍（至少 0.25 秒），同一时刻能看到五六颗。
+// 细小高清晰微粒配色偏向浅黄绿与薄荷绿，极少叠加外泛光以保持通透度
+//   所以：清楚的芯 + 很紧的一圈光；大小按长尾分布；亮度、颜色各抽各的；闪烁用噪声（不是统一的正弦）；飞得快的拉成短线（运动模糊）
+const mkPart = (x, y, vx, vy, life, trail, k = 1) => { const q = Math.random(); return {x, y, vx, vy, t: simT, life, trail, r: (1.1 + 1.6 * Math.random() ** 1.5) * k, c: Math.random(), b: .5 + .5 * Math.random() ** .6, sd: Math.random() * 300, fr: rnd(5, 14), kind: q < .48 ? 0 : q < .8 ? 1 : q < .9 ? 2 : 3, rot: Math.random() * Math.PI / 2}; };   // kind：0 针尖｜1 柔光｜2 带光芒｜3 大光斑
+function spawnParts() {
+  const n = nodes.length, c = Math.random() < .55 ? 1 : Math.random() < .7 ? 2 : 3;
+  for (let j = 0; j < c; j++) {
+    const nd = nodes[n - 1 - Math.floor(Math.random() * Math.min(n - 1, 18))];
+    const m = rnd(-.45, 1.45), dx = nd.d[0][0] + (nd.d[1][0] - nd.d[0][0]) * m, dy = nd.d[0][1] + (nd.d[1][1] - nd.d[0][1]) * m;
+    const sc = Math.random() < .2 ? rnd(1.2, 2.2) : 1;                      // 偶尔落在光面外面一点
+    parts.push(mkPart(nd.x + dx * .85 * sc + rnd(-6, 6), nd.y + dy * .85 * sc + (Math.random() - .3) * nd.W * .7, rnd(-30, 30), rnd(-22, 12), Math.max(.22, nd.life * rnd(.8, 1.8)), true, .75 + .25 * nd.I));
+  }
+}
+// 四叶印形态随机组合：描边->点线 | 描边->半调 | 淡填描边->点线 | 纯点线
+function markStyle() { const r = Math.random(); return r < .35 ? {a: 'line', b: 'dotline'} : r < .65 ? {a: 'line', b: 'dot'} : r < .85 ? {a: 'fill', b: 'dotline'} : {a: null, b: 'dotline'}; }
+function bloom(x, y) {
+  // 点击交互反馈：在点击坐标绽放一枚饱满对称的发光大四叶印
+  //   回到之前的结构，只在里面换花样：大印 六成半调点阵 / 四成点线描边，角度 ±45° 随机、慢慢转一点；小印在 细描边 / 宽边 / 描边加淡填色 里换，角度随意，不变成点
+  const big = Math.random() < .6 ? 'dot' : 'dotline';
+  marks.push({x, y, vx: 0, vy: -10, t: simT, life: 1.35, kind: big, R: big === 'dot' ? 34 : 36, rot: rnd(-Math.PI / 4, Math.PI / 4), vr: rnd(-.25, .25), twN: 3, twP: .3});
+  const n = reduce ? 3 : 4 + Math.floor(Math.random() * 3), ks = ['line', 'ring', 'fill'], a0 = Math.random() * 6.28;
+  for (let i = 0; i < n; i++) { const a = a0 + i / n * 6.28 + rnd(-.45, .45), sp = rnd(90, 230); marks.push({x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, t: simT, life: rnd(.6, 1.15), kind: ks[Math.floor(Math.random() * 3)], R: 5 + 8 * Math.random() ** 1.5, rot: Math.random() * 6.28, vr: rnd(-1.2, 1.2), twN: rnd(2, 4), twP: Math.random() * 2}); }
+  if (!reduce) for (let i = 0, N = 14 + Math.floor(Math.random() * 12); i < N; i++) { const a = Math.random() * 6.28, sp = 40 + 300 * Math.random() ** 1.6; parts.push(mkPart(x + rnd(-4, 4), y + rnd(-4, 4), Math.cos(a) * sp, Math.sin(a) * sp, rnd(.4, 1.1), false, 1.15)); }
+}
+function step(dt) {
+  // 临界阻尼弹簧：笔尖跟指针
+  const om = 2 * Math.PI * 6;            // 6 Hz 临界阻尼弹簧平滑过滤鼠标采样抖动
+  const ax = om * om * (target.x - head.x) - 2 * om * head.vx, ay = om * om * (target.y - head.y) - 2 * om * head.vy;
+  head.vx += ax * dt; head.vy += ay * dt; head.x += head.vx * dt; head.y += head.vy * dt; simT += dt;
+  const sp = Math.hypot(head.vx, head.vy);
+  vS += (sp - vS) * (1 - Math.exp(-dt / .15)); vL += (sp - vL) * (1 - Math.exp(-dt / .35));
+  if (sp > 1) { const k = Math.min(1, dt * 14); head.tx += (head.vx / sp - head.tx) * k; head.ty += (head.vy / sp - head.ty) * k; const l = Math.hypot(head.tx, head.ty) || 1; head.tx /= l; head.ty /= l; }
+  if (!lastEmit) lastEmit = {x: head.x, y: head.y};
+  let dx = head.x - lastEmit.x, dy = head.y - lastEmit.y, d = Math.hypot(dx, dy);
+  while (d >= DS) { lastEmit.x += dx / d * DS; lastEmit.y += dy / d * DS; dx = head.x - lastEmit.x; dy = head.y - lastEmit.y; d = Math.hypot(dx, dy); emitNode(lastEmit.x, lastEmit.y, head.tx, head.ty, sp, simT - Math.min(dt, d / Math.max(sp, 1))); }
+  if (!reduce && nodes.length > 2 && simT - nodes[nodes.length - 1].t < .15) {     // 正在画线时才出（停下后不在指针上冒）
+    partAcc += (dt * 11 * (.25 + .75 * smooth(60, 650, vS)) + sp * dt / 100) / 1.6;
+    while (partAcc >= 1) { partAcc -= 1; spawnParts(); }
+  }
+  for (const p of parts) { const k = Math.exp(-2.6 * dt); p.vx *= k; p.vy = p.vy * k - 28 * dt; p.x += p.vx * dt; p.y += p.vy * dt; }
+  for (const m of marks) { const k = Math.exp(-2.2 * dt); m.vx *= k; m.vy = m.vy * k - 16 * dt; m.x += m.vx * dt; m.y += m.vy * dt; m.rot += m.vr * dt; }
+}
+
+/* ---- 画 ---- */
+let pattern = null;
+// 光带内部 6×6 非重复斜交网格纹理：网格交点随机落入小四角星或微光点，固定在屏幕空间
+function latticePattern() {
+  const s = 26, N = 6, T = s * N, c = document.createElement('canvas'); c.width = c.height = Math.round(T * DPR); const g = c.getContext('2d'); g.scale(DPR, DPR);
+  g.lineWidth = 1.3;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const x = i * s, y = j * s;
+    g.strokeStyle = `rgba(130,240,90,${rnd(.72, 1).toFixed(2)})`; g.beginPath(); g.moveTo(x, y); g.lineTo(x + s, y + s); g.stroke();
+    g.strokeStyle = `rgba(130,240,90,${rnd(.72, 1).toFixed(2)})`; g.beginPath(); g.moveTo(x + s, y); g.lineTo(x, y + s); g.stroke();
+  }
+  const star = (m, k, r) => { g.beginPath(); for (let i = 0; i < 4; i++) { const q = i * Math.PI / 2; g.lineTo(m + Math.cos(q) * r, k + Math.sin(q) * r); g.quadraticCurveTo(m, k, m + Math.cos(q + Math.PI / 2) * r, k + Math.sin(q + Math.PI / 2) * r); } g.fill(); };
+  for (let j = 0; j < N * 2; j++) for (let i = 0; i < N * 2; i++) {
+    if (i % 2 !== j % 2) continue;                       // 交点：格子中心和格子角
+    const r = Math.random(), x = i * s / 2, y = j * s / 2, rs = rnd(2.2, 4.4), rd = rnd(.8, 1.5);
+    g.fillStyle = `rgba(235,255,190,${rnd(.55, 1).toFixed(2)})`;
+    for (const [ox, oy] of [[0, 0], [T, 0], [0, T], [T, T]]) {   // 贴边的交点在对边也画一份，拼起来不断
+      if ((ox && x) || (oy && y)) continue;
+      if (r < .38) star(x + ox, y + oy, rs); else if (r < .68) { g.beginPath(); g.arc(x + ox, y + oy, rd, 0, 7); g.fill(); }
+    }
+  }
+  pattern = ltx.createPattern(c, 'repeat'); pattern.setTransform(new DOMMatrix().scale(1 / DPR));
+}
+// 沿线变宽的实心形状：pts 一串点，wd 每点的宽 × k；两端半圆头。用来画「粗细不均匀」的亮管
+function ribbon(pts, wd, k) {
+  const m = pts.length, L = [], R = [];
+  for (let i = 0; i < m; i++) {
+    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(m - 1, i + 1)]; let tx = b[0] - a[0], ty = b[1] - a[1]; const l = Math.hypot(tx, ty) || 1; tx /= l; ty /= l;
+    const h = wd[i] * k / 2; L.push([pts[i][0] - ty * h, pts[i][1] + tx * h]); R.push([pts[i][0] + ty * h, pts[i][1] - tx * h]);
+  }
+  ctx.beginPath(); ctx.moveTo(L[0][0], L[0][1]);
+  for (let i = 1; i < m; i++) ctx.lineTo(L[i][0], L[i][1]);
+  ctx.arc(pts[m - 1][0], pts[m - 1][1], wd[m - 1] * k / 2, Math.atan2(L[m - 1][1] - pts[m - 1][1], L[m - 1][0] - pts[m - 1][0]), Math.atan2(R[m - 1][1] - pts[m - 1][1], R[m - 1][0] - pts[m - 1][0]), true);
+  for (let i = m - 1; i >= 0; i--) ctx.lineTo(R[i][0], R[i][1]);
+  ctx.arc(pts[0][0], pts[0][1], wd[0] * k / 2, Math.atan2(R[0][1] - pts[0][1], R[0][0] - pts[0][0]), Math.atan2(L[0][1] - pts[0][1], L[0][0] - pts[0][0]), true);
+  ctx.closePath();
+}
+// 一颗粒子：清楚的芯 + 很紧的一圈光；飞得快时拉成短线
+function drawPart(p) {
+  const a = simT - p.t, u = a / p.life;
+  const f = smooth(0, .03, a) * (1 - (p.trail ? smooth(.72, 1, u) : smooth(.45, 1, u)));   // 一下亮起、亮着、最后很快没（点击的那些慢一点没）
+  const tw = .62 + .38 * n1(a * p.fr + p.sd), al = f * p.b * tw; if (al < .01) return;    // 闪：每颗自己的节奏
+  const h = p.c < .6 ? 0 : p.c < .85 ? 1 : 2, r = p.r, v = Math.hypot(p.vx, p.vy), L = Math.min(8, Math.max(0, v - 150) * .02);   // 飞得快的沿速度方向略拉长
+  ctx.globalCompositeOperation = 'lighter';
+  if (p.kind === 3) { const R = r * 6; ctx.globalAlpha = al * .3; ctx.drawImage(PTS.bokeh[h], p.x - R, p.y - R, R * 2, R * 2); }
+  else {
+    const R = r * (p.kind === 0 ? 3.2 : 5); ctx.globalAlpha = al;
+    if (L > .3) { ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(Math.atan2(p.vy, p.vx)); ctx.scale(1 + L / R, 1); ctx.drawImage(PTS.pt[h], -R, -R, R * 2, R * 2); ctx.restore(); }
+    else ctx.drawImage(PTS.pt[h], p.x - R, p.y - R, R * 2, R * 2);
+    if (p.kind === 2) { const F = r * 7 * (.75 + .25 * tw); ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.rot); ctx.globalAlpha = al * .75; ctx.drawImage(PTS.flare, -F, -F, F * 2, F * 2); ctx.restore(); }
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+function draw() {
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, LB.width, LB.height);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0); ctx.globalAlpha = 1; ctx.shadowBlur = 0;
+  // 清掉过期的
+  // 弧长衰减规则：按「沿路径回溯距离」与时间上限共同判定淡出，确保急转弯时不出现断截突变：
+  //   改成：拖尾按「从笔尖沿路径往回量的距离」淡出（可见长度 ≈ 230×(速度/800)^0.45，随速度增长放缓），时间（0.5 秒）兜底：
+  //   急转时拖尾顺着 U 形弯绕过去、长度不突变；停下时按时间淡掉；快的时候也不会拖很长。
+  const sHead = sAcc + (lastEmit ? Math.hypot(head.x - lastEmit.x, head.y - lastEmit.y) : 0), Lv = visLen(vL);
+  const qOf = nd => Math.max((sHead - nd.s) / Lv, (simT - nd.t) / LIFE);
+  while (nodes.length && qOf(nodes[0]) >= 1) nodes.shift();
+  parts = parts.filter(p => simT - p.t < p.life); marks = marks.filter(m => simT - m.t < m.life);
+  const n = nodes.length;
+  if (n > 1) {
+    // 急停形貌冻结机制：张角、光带宽度与线头粗细由路径距离比率 Qd 决定，笔尖停下后形貌即冻结收敛；
+    //   仅让节点年龄 a 驱动「亮管->断珠」形态衰老与透明度淡出。
+    const P = [[], []], A = new Float32Array(n), Qa = new Float32Array(n), Qd = new Float32Array(n), C = [];   // A 年龄（秒）；Qa 淡出进度；Qd 形状位置
+    for (let i = 0; i < n; i++) {
+      const nd = nodes[i], a = simT - nd.t, qd = (sHead - nd.s) / nd.L, unf = (.3 + .7 * smooth(0, .3, qd)) * (1 + .15 * c01(qd))   /* 原版两条线从腰后同一片区域出来，那里约最大张开的三成，到拖尾前 25–30% 才平缓地张到正常 */, up = -14 * a;
+      A[i] = a; Qa[i] = qOf(nd); Qd[i] = qd; C[i] = [nd.x, nd.y + up];
+      for (let k = 0; k < 2; k++) P[k][i] = [nd.x + nd.d[k][0] * unf, nd.y + nd.d[k][1] * unf + up];
+    }
+    const Z = k => i => nodes[i].z * (k ? -1 : 1);                       // 螺旋的前后：+1 在前
+    const QB = .4, wc = 4.4, PITCH = 2;                                  // 管 → 短段的分界；芯最粗处；一节 = 2 个点（6 像素）
+    const fa = q => (1 - .3 * smooth(0, .5, q)) * (1 - smooth(.6, 1, q) ** 1.5);   // 管和短段共用的亮度曲线
+    const rgbMix = q => { const f = smooth(QB, 1, q); return `${Math.round(226 - 86 * f)},${Math.round(255 - 30 * f)},${Math.round(168 - 118 * f)}`; };
+    ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    // 1) 光面：顺着两条线的外包络，上下各多出半个拱高；四层叠出柔边。边缘用附近 ±6 个点的平均法线（急转弯处法线翻面会翻出尖片），弯越急光面越窄
+    const NX = new Float32Array(n), NY = new Float32Array(n), NM = new Float32Array(n);
+    for (let i = 0; i < n; i++) { let sx = 0, sy = 0, c = 0; for (let j = Math.max(0, i - 6); j <= Math.min(n - 1, i + 6); j++) { sx += nodes[j].nx; sy += nodes[j].ny; c++; } sx /= c; sy /= c; const l = Math.hypot(sx, sy); NM[i] = smooth(.3, .85, l); if (l > 1e-3) { NX[i] = sx / l; NY[i] = sy / l; } else { NX[i] = nodes[i].nx; NY[i] = nodes[i].ny; } }
+    const eP = new Float32Array(n), eM = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const o0 = (P[0][i][0] - C[i][0]) * NX[i] + (P[0][i][1] - C[i][1]) * NY[i], o1 = (P[1][i][0] - C[i][0]) * NX[i] + (P[1][i][1] - C[i][1]) * NY[i];
+      eP[i] = Math.max(o0, o1); eM[i] = Math.min(o0, o1);
+    }
+    const box = (arr, r) => { const o = new Float32Array(n); for (let i = 0; i < n; i++) { let s = 0, c = 0; for (let j = Math.max(0, i - r); j <= Math.min(n - 1, i + r); j++) { s += arr[j]; c++; } o[i] = s / c; } return o; };
+    const sP = box(eP, 8), sM = box(eM, 8);
+    const tp = i => 1 - smooth(.7, 1, Qa[i]);                           // 尾端 30% 收到中线
+    const hp = i => Math.sqrt(smooth(0, .1, Qd[i]));                    // 笔尖那头光面只贴着两条线，往后才铺开（圆头，不是齐头）
+    // 光面外沿：宽度沿线随机起伏（两边各自一条噪声）
+    const edge = (i, kk, sgn) => { const nd = nodes[i], m = nd.W * .75 * (.45 + .55 * smooth(0, .3, Qd[i])) * (.3 + .7 * nd.I) * kk * hp(i) * (1 + .15 * noise(nd.s / 90, sgn > 0 ? 5 : 8)), e = ((sgn > 0 ? sP[i] : sM[i]) + sgn * m) * tp(i) * NM[i]; return [C[i][0] + NX[i] * e, C[i][1] + NY[i] * e]; };
+    const sheet = (g, kk, ox = 0) => { g.beginPath(); for (let i = n - 1; i >= 0; i--) { const p = edge(i, kk, 1); i === n - 1 ? g.moveTo(p[0] - ox, p[1]) : g.lineTo(p[0] - ox, p[1]); } for (let i = 0; i < n; i++) { const p = edge(i, kk, -1); g.lineTo(p[0] - ox, p[1]); } g.closePath(); };
+    let Iall = 0; for (let i = 0; i < n; i++) Iall += nodes[i].I; Iall /= n;
+    const gA = smooth(0, .06, A[n - 1] + .02) * Math.min(1, n / 25) * Iall ** 1.3;     // 刚出来很短时、走得慢时淡
+    // 高斯柔边光面层（通过离屏偏移投影消除多层叠加的色阶断层，并在尾部做渐变透明淡出）：
+    //   之前光面是四层不同宽度的硬边多边形叠出柔边（每层边上一道台阶 = 色阶断层）；尾部只收窄、不变淡（尾端是一块亮的尖形，像剪出来的）。
+    //   现在：光面单独画在 SB 上，用「只留影子」的办法得到真正高斯模糊的边（形状画到画面外，只让模糊后的影子落回原处），一整块，没有台阶；
+    //   网格用同一块模糊形状当遮罩（边缘跟着软）；最后把尾部 55% 沿尾巴方向用渐变擦淡 —— 真的淡出，不是收成尖。
+    const OFF = W + 400;
+    const blurFill = (g, kk, rgb, a, blur) => { g.save(); g.shadowColor = `rgba(${rgb},1)`; g.shadowBlur = blur * DPR; g.shadowOffsetX = OFF * DPR; g.globalAlpha = a; g.fillStyle = '#000'; sheet(g, kk, OFF); g.fill(); g.restore(); };
+    sbx.setTransform(1, 0, 0, 1, 0, 0); sbx.clearRect(0, 0, SB.width, SB.height); sbx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    // 外侧大片草绿柔光垫底 + 靠线高光带增强体积感
+    blurFill(sbx, 1.05, LC.band, .34 * gA, 22); blurFill(sbx, .62, LC.band, .38 * gA, 12);
+    if (pattern) {                                                         // 淡网格（固定在画面上），用模糊的光面形状当遮罩
+      ltx.setTransform(1, 0, 0, 1, 0, 0); ltx.clearRect(0, 0, LT.width, LT.height); ltx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      blurFill(ltx, .95, '255,255,255', 1, 14);
+      ltx.globalCompositeOperation = 'source-in'; ltx.globalAlpha = .46 * gA; ltx.fillStyle = pattern; ltx.fillRect(0, 0, W, H); ltx.globalCompositeOperation = 'source-over'; ltx.globalAlpha = 1;
+      sbx.setTransform(1, 0, 0, 1, 0, 0); sbx.drawImage(LT, 0, 0); sbx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    }
+    // 光面边缘一排小点（按弧长固定间隔，留在原地）：大小、亮度一颗颗不同，偶尔缺一颗
+    sbx.fillStyle = `rgba(${LC.dot},1)`;
+    for (let i = 0; i < n; i++) {
+      if (Math.round(nodes[i].s / DS) % 2) continue;
+      const h = nodes[i].h; if (h < .1) continue;
+      const f = smooth(.03, .12, A[i]) * Math.max(0, 1 - Qa[i]) ** 1.2 * nodes[i].I ** 1.3 * hp(i); if (f < .02) continue;
+      for (const sgn of [-1, 1]) { const p = edge(i, .92, sgn), hh = sgn > 0 ? h : (h * 7.31) % 1; sbx.globalAlpha = (.3 + .45 * hh) * f; sbx.beginPath(); sbx.arc(p[0], p[1], .65 + .85 * hh, 0, 7); sbx.fill(); }
+    }
+    sbx.globalAlpha = 1;
+    // 尾部淡出：从淡出进度 0.45 处到尾端，沿这一段的方向用渐变擦（擦的区域比光面宽得多，模糊的边也一起擦掉）
+    let iq = 0; while (iq < n - 1 && Qa[iq] > .45) iq++;
+    if (iq > 2) {
+      const a0 = C[iq], b0 = C[0]; let dx = b0[0] - a0[0], dy = b0[1] - a0[1]; const L = Math.hypot(dx, dy);
+      if (L > 4) {
+        dx /= L; dy /= L;
+        const g = sbx.createLinearGradient(a0[0], a0[1], b0[0], b0[1]);
+        for (let j = 0; j <= 10; j++) { const t = j / 10; g.addColorStop(t, `rgba(0,0,0,${(smooth(0, 1, t) ** 1.15).toFixed(3)})`); }
+        const M = 110, X = 60;
+        sbx.globalCompositeOperation = 'destination-out'; sbx.fillStyle = g; sbx.beginPath();
+        for (let i = iq; i >= 0; i--) sbx.lineTo(C[i][0] + NX[i] * M, C[i][1] + NY[i] * M);
+        sbx.lineTo(b0[0] + dx * X + NX[0] * M, b0[1] + dy * X + NY[0] * M); sbx.lineTo(b0[0] + dx * X - NX[0] * M, b0[1] + dy * X - NY[0] * M);
+        for (let i = 0; i <= iq; i++) sbx.lineTo(C[i][0] - NX[i] * M, C[i][1] - NY[i] * M);
+        sbx.closePath(); sbx.fill(); sbx.globalCompositeOperation = 'source-over';
+      }
+    }
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.drawImage(SB, 0, 0); ctx.restore();
+    // 2) 两条线：一整串珠子（刚出来的互相重叠成光滑亮管，往后显出一颗颗、拉开、缩小、淡掉）+ 年轻段一条光滑的芯 + 沿整条线连续的光晕
+    const prof = (i, q) => wc * (.2 + .8 * smooth(0, QB, Qd[i])) * (1 - .6 * smooth(QB, 1, q)) * (.55 + .45 * nodes[i].I) * (.25 + .75 * smooth(0, .07, A[i]));   // 粗细：线头细（按形状位置）、越旧越粗，变成珠子后再缩
+    let It = 0; for (let i = 0; i < n; i++) It += nodes[i].I; It /= n;
+    const aT = .45 + .55 * It;                                           // 慢时淡
+    for (let k = 0; k < 2; k++) {
+      const z = Z(k), nz = i => 1 + .16 * noise(nodes[i].s / 60, 13 + k * 4);   // 粗细沿线随机起伏（原版不均匀），两条线各自一条
+      const pts = [], wd = [];
+      for (let i = n - 1; i >= 0; i--) { const q = Qa[i]; if (q >= 1) break; pts.push(P[k][i]); wd.push(prof(i, q) * fa(q) * (1 + .15 * z(i)) * nz(i)); }
+      if (pts.length > 1) {
+        ctx.save(); ctx.globalAlpha = 1;
+        ctx.shadowColor = `rgba(${LC.halo},${(.85 * aT).toFixed(3)})`; ctx.shadowBlur = 26 * DPR * (.6 + .4 * It);
+        ctx.fillStyle = `rgba(${LC.halo},${(.07 * aT).toFixed(3)})`; ribbon(pts, wd, 5); ctx.fill();   // 大范围泛光（比重：线不能压过光面）
+        ctx.shadowColor = `rgba(${LC.halo},${(.9 * aT).toFixed(3)})`; ctx.shadowBlur = 15 * DPR * (.6 + .4 * It);
+        ctx.fillStyle = `rgba(${LC.halo},${(.42 * aT).toFixed(3)})`; ribbon(pts, wd, 2.4); ctx.fill();   // 外圈光
+        ctx.shadowColor = `rgba(200,255,120,${(.9 * aT).toFixed(3)})`; ctx.shadowBlur = 4 * DPR;
+        ctx.fillStyle = `rgba(200,255,120,${(.35 * aT).toFixed(3)})`; ribbon(pts, wd, 1.4); ctx.fill();   // 芯外一圈浅光
+        const cp = [], cw = []; for (let i = n - 1; i >= 0; i--) { const q = Qa[i]; if (q >= .45) break; cp.push(P[k][i]); cw.push(prof(i, q) * (1 - smooth(.25, .45, q)) * (1 + .15 * z(i)) * nz(i)); }
+        if (cp.length > 1) { ctx.shadowBlur = 0; ctx.fillStyle = `rgba(${LC.core},${aT.toFixed(3)})`; ribbon(cp, cw, 1); ctx.fill(); }   // 年轻段光滑的芯，拖尾 25–45% 处变细消失
+        ctx.restore();
+      }
+      // 珠子：每节 2 个点（6 像素），从笔尖一直排到尾；缝从 0.35 起拉开。每颗的大小、缝、亮度各自抖一点
+      ctx.lineCap = 'round';
+      for (let j = n - 1; j - PITCH >= 0; j--) {
+        if (Math.round(nodes[j].s / DS) % PITCH) continue;
+        const Q = P[k].slice(j - PITCH, j + 1), im = j - 1, q = Qa[im]; if (q >= 1) continue;
+        const h = nodes[im].h, h2 = (h * 13.7 + k * .37) % 1, zz = z(im), Ii = nodes[im].I;
+        const gp = Math.min(.9, .75 * smooth(.35, .85, q) * (.6 + .8 * h2)), al = fa(q) * (1 + .14 * zz) * (.45 + .55 * Ii) * aT * smooth(.2, .42, q) * (.75 + .5 * h), ww = prof(im, q) * (1 + .1 * zz) * nz(im) * (.8 + .4 * h2);
+        if (al < .01) continue;
+        const at = u => { const i = Math.min(PITCH - 1, Math.floor(u)), f = u - i; return [Q[i][0] + (Q[i + 1][0] - Q[i][0]) * f, Q[i][1] + (Q[i + 1][1] - Q[i][1]) * f]; };
+        const u0 = PITCH * gp / 2, u1 = PITCH - PITCH * gp / 2, p0 = at(u0), p1 = at(u1);
+        ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); for (let i = Math.ceil(u0); i < u1; i++) ctx.lineTo(Q[i][0], Q[i][1]); ctx.lineTo(p1[0], p1[1]);
+        ctx.globalAlpha = Math.min(1, 1.05 * al); ctx.strokeStyle = `rgba(${rgbMix(q)},1)`; ctx.lineWidth = ww; ctx.stroke();
+      }
+    }
+  }
+  // 3) 粒子
+  for (const p of parts) drawPart(p);
+  // 4) 四叶印
+  for (const m of marks) {
+    const p = (simT - m.t) / m.life, tw = Math.max(0, Math.sin(Math.PI * (p * m.twN + m.twP))) ** 3;
+    if (m.kind === 'leaf') leafMark(ctx, m.x, m.y, m.R, m.rot, 1, p, tw);
+    else if (m.kind === 'morph') {                                   // 两段：先 m.a（亮描边 / 描边加淡填色，或没有），再 m.b（点线描边 / 半调点阵）
+      const toDot = smooth(.3, .55, p);
+      if (m.a) { mark(m.a, m.x, m.y, m.R, m.rot, c01(p / .06) * (1 - toDot), Math.min(p, .5), tw); if (toDot > .01) mark(m.b, m.x, m.y, m.R * 1.05, m.rot, toDot * (1 - smooth(.85, 1, p)), Math.max(p, .3), 0); }
+      else mark(m.b, m.x, m.y, m.R * .9, m.rot, 1 - smooth(.85, 1, p), p * .8, tw);
+    } else mark(m.kind, m.x, m.y, m.R, m.rot, m.kind === 'dot' || m.kind === 'dotline' ? 1 - smooth(.85, 1, p) : c01(p / .08) * (1 - smooth(.7, 1, p)), p, tw);
+  }
+  // 5) 笔尖：一点光（停着时轻轻呼吸）
+  const sp = Math.hypot(head.vx, head.vy), breath = .35 + .15 * Math.sin(simT * 2.4);
+  nDot(head.x, head.y, 2.2 + 1.6 * smooth(0, 600, sp), .5 * Math.max(breath, smooth(0, 300, sp)));
+  ctx.globalAlpha = 1;
+  // 6) 合到底上：相加 + 很淡的正片叠底（见开头 LB 的说明）
+  mctx.setTransform(1, 0, 0, 1, 0, 0); mctx.globalCompositeOperation = 'source-over'; mctx.globalAlpha = 1; mctx.drawImage(BG, 0, 0);
+  t1x.globalCompositeOperation = tbx.globalCompositeOperation = 'copy'; t1x.imageSmoothingQuality = tbx.imageSmoothingQuality = 'high';
+  t1x.drawImage(LB, 0, 0, T1.width, T1.height); tbx.drawImage(T1, 0, 0, TB.width, TB.height); t1x.drawImage(TB, 0, 0, T1.width, T1.height);
+  mctx.imageSmoothingEnabled = true; mctx.imageSmoothingQuality = 'high';
+  mctx.globalCompositeOperation = 'multiply'; mctx.globalAlpha = LP.soft; mctx.drawImage(T1, 0, 0, LB.width, LB.height);
+  mctx.globalAlpha = LP.sharp; mctx.drawImage(LB, 0, 0);
+  if (LP.add < 1) { mctx.globalCompositeOperation = 'screen'; mctx.globalAlpha = 1 - LP.add; mctx.drawImage(LB, 0, 0); }   // 底 + (1−ADD)·光·(1−底)
+  mctx.globalCompositeOperation = 'lighter'; mctx.globalAlpha = LP.add; mctx.drawImage(LB, 0, 0);                              // + ADD·光
+  mctx.globalCompositeOperation = 'source-over';
+}
+
+/* ---- 输入与自动演示 ---- */
+let demo = true, lastInput = -1e9, demoT = 0, nextDemoBloom = 3;
+function setTarget(x, y, instant) { target.x = x; target.y = y; if (!head.init || instant) { head.x = x; head.y = y; head.vx = head.vy = 0; head.init = true; lastEmit = null; } }
+cv.addEventListener('pointerdown', e => { lastInput = performance.now(); setTarget(e.clientX, e.clientY, e.pointerType !== 'mouse'); bloom(e.clientX, e.clientY); });
+cv.addEventListener('pointermove', e => { lastInput = performance.now(); const es = e.getCoalescedEvents ? e.getCoalescedEvents() : [e]; const l = es[es.length - 1] || e; setTarget(l.clientX, l.clientY); });
+function demoTarget(dt) {                    // 自动演示：一条随速度变化的曲线（像有人在画面上划）
+  demoT += dt;
+  const t = demoT, cx = W / 2, cy = H / 2, ax = W * .36, ay = H * .38;
+  const sp = .6 + .4 * noise(t * .25, 9);
+  const u = t * sp * 1.7;
+  return [cx + ax * Math.sin(u * 1.13 + .4 * noise(t * .3, 7)), cy + ay * Math.sin(u * 1.71 + 1.1) * (.8 + .2 * noise(t * .2, 8))];
+}
+
+/* ---- 主循环 ---- */
+let last = performance.now(), acc = 0;
+function frame(now) {
+  let dt = Math.min(.05, (now - last) / 1000); last = now;
+  const idle = now - lastInput > 2500;
+  if (demo && idle) {
+    const [x, y] = demoTarget(dt * scale); setTarget(x, y);
+    if (demoT > nextDemoBloom) { bloom(head.x, head.y); nextDemoBloom = demoT + rnd(3.5, 6); }
+  }
+  acc += dt * scale; const h = 1 / 240;
+  while (acc >= h) { step(h); acc -= h; }
+  draw();
+  requestAnimationFrame(frame);
+}
+function resize() {
+  DPR = Math.min(2, devicePixelRatio || 1); W = innerWidth; H = innerHeight;
+  cv.width = LB.width = SB.width = LT.width = Math.round(W * DPR); cv.height = LB.height = SB.height = LT.height = Math.round(H * DPR); T1.width = Math.ceil(LB.width / 3); T1.height = Math.ceil(LB.height / 3); TB.width = Math.ceil(LB.width / TS); TB.height = Math.ceil(LB.height / TS); paintBg(); latticePattern();
+  if (!head.init) setTarget(W / 2, H / 2, true);
+}
+addEventListener('resize', resize); resize();
+// 控制条
+const press = (grp, btn) => grp.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+document.querySelectorAll('#bgGrp button').forEach(b => b.onclick = () => { bgMode = b.dataset.bg; press(document.getElementById('bgGrp'), b); paintBg(); });
+document.querySelectorAll('#spdGrp button').forEach(b => b.onclick = () => { scale = +b.dataset.spd; press(document.getElementById('spdGrp'), b); });
+const demoBtn = document.getElementById('demoBtn');
+demoBtn.onclick = () => { demo = !demo; demoBtn.setAttribute('aria-pressed', String(demo)); if (demo) lastInput = -1e9; };
+// 测试用：按 240 Hz 固定步长把一条路径快进跑完，在指定时刻画帧，返回 JPEG（不受标签页降频影响）
+window.__lingyunRun = (path, T, at, clicks = []) => {
+  demo = false; demoBtn.setAttribute('aria-pressed', 'false'); lastInput = 1e15;
+  const [x0, y0] = path(0); setTarget(x0, y0, true); nodes = []; parts = []; marks = []; vS = vL = 0; partAcc = 0; sAcc = 0; nextMarkS = 120; ph = Math.random() * 6.28; eye = {n: -1, kL: 1, kA: 1, kd: .41}; eyeA = 1; eyeKd = .41;
+  const h = 1 / 240, out = []; let k = 0, c = 0;
+  for (let t = 0; t <= T + 1e-9; t += h) {
+    const [x, y] = path(t); target.x = x; target.y = y;
+    while (c < clicks.length && clicks[c][0] <= t) { bloom(clicks[c][1], clicks[c][2]); c++; }
+    step(h);
+    while (k < at.length && at[k] <= t + 1e-9) { draw(); out.push(cv.toDataURL('image/jpeg', .9)); k++; }
+  }
+  return out;
+};
+window.__lingyunSet = o => Object.assign(LP, o);   // 测试用：改合成参数
+window.__lingyun = () => ({nodes: nodes.length, head: {...head}, tail: nodes.slice(-8).map(n => [n.s, n.d.map(d => d.map(v => +v.toFixed(1))), +n.z.toFixed(2), +n.W.toFixed(1)])});   // 调试用：看最近几个点的偏移
+requestAnimationFrame(t => { last = t; requestAnimationFrame(frame); });
+})();
+</script>
+</body>
+</html>
